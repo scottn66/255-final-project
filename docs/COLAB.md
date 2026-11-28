@@ -101,8 +101,8 @@ PYTHONPATH=src python -m sw.train --model transformer --data-root /content/sw_ov
 
    Judge it with `gates.judge_overfit(gates.read_metrics("/content/sw_gates/tf_overfit/metrics.jsonl"), pixels=gates.class_pixels("/content/sw_overfit_root"))`:
 
-   - **Pass (the head as it is now, without the spectral skip):** within 600 epochs, at least one epoch has film, basket, cardboard and bag *all* above 0.9 training IoU. The first such epoch counts, so a later loss spike does not hide a pass. Filament and video tape are reported but not judged: they are 1 to 2 pixels wide and the head blurs boundaries by about a pixel, so they can stay low without anything being wrong.
-   - **Pass (once the head has the spectral skip):** `train_fg_miou` above 0.95, all six object classes included.
+   - **Pass (without `--head-skip`, the default):** within 600 epochs, at least one epoch has film, basket, cardboard and bag *all* above 0.9 training IoU. The first such epoch counts, so a later loss spike does not hide a pass. Filament and video tape are reported but not judged: they are 1 to 2 pixels wide and the head blurs boundaries by about a pixel, so they can stay low without anything being wrong.
+   - **Pass (with `--head-skip`; no run of this rule is recorded in the repo):** `train_fg_miou` above 0.95, all six object classes included.
    - **Still rising at epoch 600:** resume to 900 (`--resume /content/sw_gates/tf_overfit/last.pt --epochs 900`) before calling it a failure.
    - **Fail:** the loss is flat, or no epoch has all four large classes above 0.9. Run the CNN (`--model cnn`) on the same cubes and flags. If the CNN fits, look at the transformer (token order, tokenizer input scale, the head). If it does not fit either, look at the labels, the class weights and the loss.
 
