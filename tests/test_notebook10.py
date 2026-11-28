@@ -70,7 +70,7 @@ def settings(monkeypatch):
     return _settings(monkeypatch)
 
 
-def test_notebook_is_valid_and_committed_without_outputs():
+def test_notebook_is_valid():
     nb = _notebook()
     assert nb["nbformat"] == 4
     assert nb["cells"]
@@ -80,9 +80,12 @@ def test_notebook_is_valid_and_committed_without_outputs():
         assert cell["cell_type"] in ("markdown", "code")
         assert isinstance(cell["source"], list)
         if cell["cell_type"] == "code":
-            assert cell["outputs"] == [] and cell["execution_count"] is None  # not run yet
+            assert isinstance(cell["outputs"], list)  # committed with the outputs of its Colab run
             ast.parse("".join(cell["source"]))
-    assert "widgets" not in nb["metadata"]
+    # Colab stores the progress bars' widget state. GitHub cannot render a notebook
+    # whose widget metadata lacks the "state" key.
+    for widget_state in nb["metadata"].get("widgets", {}).values():
+        assert "state" in widget_state
     header = "".join(nb["cells"][0]["source"])
     assert "/blob/wp7-head-skip/notebooks/10_fullres_head_skip.ipynb" in header
     assert header.rstrip().endswith("AI-assisted notebook; Scott reviews every line.")
