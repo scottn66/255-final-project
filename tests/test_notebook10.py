@@ -81,11 +81,12 @@ def test_notebook_is_valid():
         assert isinstance(cell["source"], list)
         if cell["cell_type"] == "code":
             assert isinstance(cell["outputs"], list)  # committed with the outputs of its Colab run
+            assert cell["execution_count"] is None or isinstance(cell["execution_count"], int)
             ast.parse("".join(cell["source"]))
     # Colab stores the progress bars' widget state. GitHub cannot render a notebook
     # whose widget metadata lacks the "state" key.
     for widget_state in nb["metadata"].get("widgets", {}).values():
-        assert "state" in widget_state
+        assert isinstance(widget_state.get("state"), dict)
     header = "".join(nb["cells"][0]["source"])
     assert "/blob/wp7-head-skip/notebooks/10_fullres_head_skip.ipynb" in header
     assert header.rstrip().endswith("AI-assisted notebook; Scott reviews every line.")
