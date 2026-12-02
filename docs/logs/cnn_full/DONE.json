@@ -1,0 +1,30 @@
+{
+  "result": {
+    "best_val_fg_miou": 0.4633102974547108,
+    "best_epoch": 56,
+    "epochs_ran": 60,
+    "param_count": 571879,
+    "out_dir": "/content/drive/MyDrive/sw_runs/fullres/cnn_full"
+  },
+  "train_args": [
+    "--model",
+    "cnn",
+    "--lr",
+    "1e-3",
+    "--batch-size",
+    "8",
+    "--no-cosine",
+    "--standardize",
+    "--epochs",
+    "60",
+    "--num-workers",
+    "2",
+    "--device",
+    "cuda",
+    "--data-root",
+    "/content/data/spectralwaste_segmentation"
+  ],
+  "resumed": false,
+  "commit": "318358e1c120dfd47bcde2c1ea58f4495944512e",
+  "wall_seconds": 3865.5
+}
