@@ -5,9 +5,9 @@ convolutions, plus a module that runs several dilated depthwise convolutions
 in parallel and mixes them with a 1x1. This file is a narrowed version of
 that idea, sized for 224-band cubes.
 
-It is the CNN control row for the Nov 4 checkup. The published hyperspectral
-bar is MiniNet-v2 at 52.8 FG mIoU and SegFormer-B0 at 54.3. This scaffold
-does not try to hit that bar.
+It is the CNN control. It is not the published MiniNet-v2, which scores
+52.8 FG mIoU on this dataset (SegFormer-B0 scores 54.3), and it was not
+tuned to reach those numbers.
 
 The first layer is a 1x1 convolution. A 3x3 on 224 bands would spend the
 parameter budget on the stem (224 * width * 9) before any spatial mixing.

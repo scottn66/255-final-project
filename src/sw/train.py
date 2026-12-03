@@ -1,10 +1,8 @@
 """Training harness for SpectralWaste.
 
 ``--model cnn`` (the default) is ``MiniNetSeg``. ``--model transformer``
-is the band-token scaffold in ``sw.models.transformer``. That forward
-raises ``NotImplementedError`` until the TODOs in
-``docs/TRANSFORMER-TODO.md`` are filled in. Leaving ``--model`` unset
-keeps the CNN path.
+is the band-token transformer in ``sw.models.transformer`` (488,487
+parameters at the defaults). Leaving ``--model`` unset keeps the CNN path.
 
 ``train(model, cfg)`` runs AdamW and weighted cross-entropy, reports
 foreground mIoU on the validation split after every epoch, and writes
@@ -12,14 +10,42 @@ foreground mIoU on the validation split after every epoch, and writes
 ``cfg.out_dir``. ``last.pt`` is the resume file (model, optimizer,
 scheduler, epoch, best foreground mIoU). ``best.pt`` is the best weights.
 
+Each ``metrics.jsonl`` row also has the training-set FG mIoU and per-class
+IoU of that epoch and its wall time; ``metrics.csv`` keeps its original
+columns so older runs can still be resumed.
+
+The optimiser recipe is three flags, all off by default: ``--warmup-steps``
+(linear warmup, counted in optimizer steps), ``--clip-grad-norm`` (clip the
+global gradient norm before each step) and ``--cosine-floor`` (the cosine
+schedule stops at that fraction of ``--lr``, not at 0). Why: on four real
+cubes at a constant learning rate with no clipping, one seed's loss jumped
+from 0.10 to 1.13 near epoch 550 (``sw.gates``).
+
+The overfit-one-batch check (no augmentation, 4 training cubes that hold
+all six object classes, linked into a small root by
+``sw.gates.build_subset_root``; the pass rule is ``sw.gates.judge_overfit``
+and ``docs/COLAB.md``) is::
+
+    PYTHONPATH=src python -m sw.train --model transformer --data-root <subset root> \
+        --downsample 2 --no-aug --no-cosine --max-train-images 4 --max-val-images 4 \
+        --batch-size 4 --epochs 600
+
 Run it from the repo root:
 
     PYTHONPATH=src python -m sw.train --smoke
     PYTHONPATH=src python -m sw.train --model transformer --smoke
     PYTHONPATH=src python -m sw.train --epochs 30 --batch-size 4 --out-dir runs/cnn
 
+The band-collapsed control for the fusion claim is the same transformer
+with ``--tokenizer collapsed --depth-spectral 0 --depth-spatial 8``
+(491,191 parameters against 488,487). Give it its own ``--out-dir``.
+
+``--head-skip`` (transformer only, off by default) adds the head's
+full-resolution spectral skip: 4,112 more parameters on either model.
+``python -m sw.skip_probe`` scores such a run with each head path zeroed.
+
 ``--smoke`` is two optimizer steps on a few images. It is a CPU-friendly
-wiring check. The number it prints is not a result to put on a slide.
+wiring check. The number it prints is not a result.
 
 A full run reads every cube from disk each epoch (about 24 GB unzipped).
 That is a Colab GPU job. Put the cubes on local disk and the checkpoints
@@ -33,19 +59,27 @@ import argparse
 import csv
 import json
 import math
+import os
 import random
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Subset
 
-from sw.data import CLASS_NAMES, SpectralWasteDataset, class_weights
-from sw.metrics import ConfusionMeter
+from sw.data import (
+    CLASS_NAMES,
+    HYPER_LT_TRAIN_PIXEL_COUNTS,
+    SpectralWasteDataset,
+    class_weights,
+)
+from sw.metrics import NUM_CLASSES, ConfusionMeter, fg_miou_from_cm
 from sw.models.cnn import MiniNetSeg, count_parameters
-from sw.models.transformer import BandTransformer
+from sw.models.transformer import BandTransformer, init_seg_head_prior_bias
+from sw.standardize import BandStandardizer, load_or_compute_band_stats
 
 
 @dataclass
@@ -75,9 +109,66 @@ class TrainConfig:
     ignored and a line is printed. ``resume`` is a ``last.pt`` path; training
     continues at the next epoch and the metrics files are appended.
 
+    ``warmup_steps`` (W) ramps the learning rate linearly over the first W
+    optimizer steps of the run: step k (counting from 1) uses the scheduled
+    rate times ``min(1, k / W)``. The scheduled rate is ``lr``, or with
+    ``cosine`` the cosine value of the current epoch, so the two multiply:
+    cosine moves once per epoch, warmup once per step. ``0`` is no warmup.
+    The step count is stored in ``last.pt``, so a resume continues the ramp.
+
+    ``clip_grad_norm`` (C) rescales the gradient of all parameters to a
+    global L2 norm of at most C before each optimizer step
+    (``torch.nn.utils.clip_grad_norm_``). ``None`` is no clipping. With it
+    on, each ``metrics.jsonl`` row has ``grad_norm_max``, the largest
+    norm of the epoch before clipping.
+
+    ``cosine_floor`` (F) is the lowest point of the cosine schedule as a
+    fraction of ``lr`` (``eta_min = lr * F``). ``0`` anneals to zero. It
+    bounds the schedule, not the warmup ramp, and does nothing without
+    ``cosine``.
+
     ``model`` is ``"cnn"`` (``MiniNetSeg``) or ``"transformer"``
     (``BandTransformer``). The depth, width, head, MLP, patch, and group
     fields size the transformer. A CNN run stores them and leaves them unused.
+
+    ``augment=False`` turns off the training flips and makes a training crop
+    a center crop, so every epoch sees exactly the same pixels. It is for
+    the overfit-one-batch check.
+
+    ``standardize`` applies per-band mean/std from the TRAIN split only
+    (cached at ``stats_path``, default ``{out_dir}/band_stats.pt``). Val and
+    test use the same affine. See ``docs/INPUT-BLIND.md``.
+
+    ``pe_init_std`` scales ``IndexBandPE`` after its default ``N(0, 1)`` draw
+    (transformer only). ``1.0`` leaves today's initialisation alone.
+
+    ``head_prior_bias`` sets the SegHead final conv bias to ``log`` train
+    class priors (transformer only; default off).
+
+    ``tokenizer`` is ``"band"`` (``BandTokenizer``, the default) or
+    ``"collapsed"`` (``CollapsedTokenizer``: a 1x1 conv mixes all bands
+    before the patch embedding). Transformer only. ``"collapsed"`` needs
+    ``depth_spectral=0``; with ``depth_spatial=8`` it is the
+    parameter-matched control for the default model (491,191 against
+    488,487 parameters; FLOPs and step time are not matched). ``group`` and
+    ``pe_init_std`` have no effect with it. A config saved before this
+    field existed has no ``tokenizer`` entry and means ``"band"``.
+
+    ``head_skip`` turns on the head's full-resolution spectral skip (a 1x1
+    conv from the input bands to 16 channels, joined to the decoder map
+    before the head's last two convs). Transformer only, default off, and
+    4,112 more parameters at 224 bands. A config saved before this field
+    existed has no ``head_skip`` entry and means off. A checkpoint resumes
+    only with the setting it was trained with.
+
+    Default ``lr`` stays ``1e-3`` for both models. For the transformer on
+    raw (non-standardised) cubes, ``3e-4`` is the recommended starting
+    point; see ``docs/INPUT-BLIND.md``.
+
+    Batch size: the CNN has BatchNorm, so it needs at least 2 images per
+    training batch. The transformer has no batch statistics and may train
+    on batches of 1. A transformer ``crop_size`` must be a multiple of
+    ``patch``: the tokenizer would drop the remainder anyway.
     """
 
     data_root: str | None = None
@@ -107,6 +198,16 @@ class TrainConfig:
     mlp_ratio: float = 4.0
     patch: int = 8
     group: int = 16
+    augment: bool = True
+    warmup_steps: int = 0
+    clip_grad_norm: float | None = None
+    cosine_floor: float = 0.0
+    standardize: bool = False
+    stats_path: str | None = None
+    pe_init_std: float = 1.0
+    head_prior_bias: bool = False
+    tokenizer: str = "band"
+    head_skip: bool = False
 
 
 def resolve_device(name: str) -> torch.device:
@@ -181,25 +282,37 @@ def _crop(cube, mask, size: int, *, train: bool):
 class TransformedSplit(Dataset):
     """A SpectralWaste split plus the harness crop, flip, and downsample."""
 
-    def __init__(self, base, indices, crop_size, downsample, train: bool):
+    def __init__(
+        self,
+        base,
+        indices,
+        crop_size,
+        downsample,
+        train: bool,
+        standardizer: BandStandardizer | None = None,
+    ):
         self.base = base
         self.indices = list(indices)
         self.crop_size = crop_size
         self.downsample = downsample
         self.train = train
+        self.standardizer = standardizer
 
     def __len__(self):
         return len(self.indices)
 
     def __getitem__(self, index):
         cube, mask = self.base[self.indices[index]]
-        return prepare_sample(
+        cube, mask = prepare_sample(
             cube,
             mask,
             train=self.train,
             crop_size=self.crop_size,
             downsample=self.downsample,
         )
+        if self.standardizer is not None:
+            cube = self.standardizer(cube)
+        return cube, mask
 
 
 def _seed_worker(worker_id: int) -> None:
@@ -234,14 +347,48 @@ def _loader(dataset, cfg: TrainConfig, shuffle: bool, pin_memory: bool, drop_las
     )
 
 
-def _split(cfg: TrainConfig, name: str, limit: int | None, train: bool) -> TransformedSplit:
+def _split(
+    cfg: TrainConfig,
+    name: str,
+    limit: int | None,
+    train: bool,
+    standardizer: BandStandardizer | None = None,
+) -> TransformedSplit:
     base = SpectralWasteDataset(cfg.data_root, split=name, random_flip=False)
     if len(base) == 0:
         raise RuntimeError(f"{name} split is empty under {cfg.data_root or 'SW_ROOT'}")
     n = len(base) if limit is None else min(len(base), limit)
     if n < 1:
         raise RuntimeError(f"{name} split has no images to load")
-    return TransformedSplit(base, range(n), cfg.crop_size, cfg.downsample, train=train)
+    return TransformedSplit(
+        base,
+        range(n),
+        cfg.crop_size,
+        cfg.downsample,
+        train=train,
+        standardizer=standardizer,
+    )
+
+
+def _resolve_standardizer(cfg: TrainConfig) -> BandStandardizer | None:
+    """Build a train-only band standardizer, or ``None`` when the flag is off."""
+    if not cfg.standardize:
+        return None
+    stats_path = cfg.stats_path
+    if stats_path is None:
+        stats_path = str(Path(cfg.out_dir) / "band_stats.pt")
+    # Stats from the raw train cubes (no aug / crop). Limits follow max_train_images
+    # so a smoke or subset run does not scan the whole split.
+    base = SpectralWasteDataset(cfg.data_root, split="train", random_flip=False)
+    if len(base) == 0:
+        raise RuntimeError(f"train split is empty under {cfg.data_root or 'SW_ROOT'}")
+    n = len(base) if cfg.max_train_images is None else min(len(base), cfg.max_train_images)
+    if n < 1:
+        raise RuntimeError("train split has no images to compute band stats")
+    subset = Subset(base, list(range(n)))
+    mean, std = load_or_compute_band_stats(stats_path, subset, split="train")
+    print(f"standardize: train band stats -> {stats_path}  (C={mean.numel()})")
+    return BandStandardizer(mean, std)
 
 
 def _iou_payload(iou) -> dict:
@@ -251,6 +398,28 @@ def _iou_payload(iou) -> dict:
         value = float(value)
         payload[name] = None if math.isnan(value) else value
     return payload
+
+
+def _count_pairs(counts: torch.Tensor, logits: torch.Tensor, masks: torch.Tensor) -> None:
+    """Add this batch's (true, predicted) pixel pairs to ``counts`` in place.
+
+    ``counts`` is a flat ``NUM_CLASSES ** 2`` tensor on the training device,
+    so the training metric needs no copy to the CPU and no GPU sync inside
+    the step; it is read once per epoch. Entry ``t * NUM_CLASSES + p``
+    counts pixels of true class ``t`` predicted as ``p`` (the layout of
+    ``sw.metrics.confusion_matrix``).
+
+    Labels are not range-checked here, since that check would force a sync:
+    an out-of-range label already fails in the loss, and it would also
+    make ``counts`` longer than ``NUM_CLASSES ** 2``, which fails when the
+    epoch reshapes it.
+    """
+    pred = logits.argmax(dim=1)
+    pairs = masks.reshape(-1).long() * NUM_CLASSES + pred.reshape(-1)
+    if counts.device.type == "mps":  # count on the CPU there, to be safe
+        counts += torch.bincount(pairs.cpu(), minlength=NUM_CLASSES**2).to(counts.device)
+    else:
+        counts += torch.bincount(pairs, minlength=NUM_CLASSES**2)
 
 
 def _evaluate(model, loader, device) -> tuple[float, dict]:
@@ -263,10 +432,48 @@ def _evaluate(model, loader, device) -> tuple[float, dict]:
     return meter.fg_miou(), _iou_payload(meter.per_class_iou())
 
 
+def _has_batchnorm(model: nn.Module) -> bool:
+    return any(isinstance(module, nn.modules.batchnorm._BatchNorm) for module in model.modules())
+
+
+def _check_tokenizer(cfg: TrainConfig) -> None:
+    """The ``tokenizer`` rules, worded for the CLI.
+
+    ``_check_cfg`` and ``build_model`` both call this, so ``main`` (which
+    builds the model before ``train`` checks the config) reports a bad
+    combination with the flag names.
+    """
+    if cfg.tokenizer not in ("band", "collapsed"):
+        raise ValueError(f"tokenizer must be 'band' or 'collapsed', got {cfg.tokenizer!r}")
+    if cfg.tokenizer != "band" and cfg.model != "transformer":
+        raise ValueError("--tokenizer applies only to --model transformer")
+    if cfg.tokenizer == "collapsed" and cfg.depth_spectral > 0:
+        raise ValueError(
+            f"--tokenizer collapsed needs --depth-spectral 0, got {cfg.depth_spectral}: with one "
+            "band group a spectral block is a per-token MLP, not attention over bands. "
+            "The parameter-matched control is --depth-spectral 0 --depth-spatial 8 "
+            "(matched against the default 2+6 model)"
+        )
+
+
+def _check_head_skip(cfg: TrainConfig) -> None:
+    """``head_skip`` is a transformer option. ``_check_cfg`` and ``build_model`` both call this."""
+    if cfg.head_skip and cfg.model != "transformer":
+        raise ValueError("--head-skip applies only to --model transformer")
+
+
+def _has_head_skip(model: nn.Module) -> bool:
+    """True when ``model`` is a transformer whose head has the spectral skip."""
+    return getattr(getattr(model, "head", None), "skip", None) is not None
+
+
 def _check_cfg(cfg: TrainConfig) -> None:
     if cfg.epochs < 1:
         raise ValueError(f"epochs must be >= 1, got {cfg.epochs}")
-    if cfg.batch_size < 2:
+    if cfg.batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {cfg.batch_size}")
+    # Only the CNN has BatchNorm, which cannot estimate a variance from one image.
+    if cfg.model != "transformer" and cfg.batch_size < 2:
         raise ValueError(
             f"batch_size must be >= 2 so BatchNorm does not train on a batch of 1, got {cfg.batch_size}"
         )
@@ -280,6 +487,12 @@ def _check_cfg(cfg: TrainConfig) -> None:
         value = getattr(cfg, name)
         if value is not None and value < 1:
             raise ValueError(f"{name} must be >= 1, got {value}")
+    if cfg.warmup_steps < 0:
+        raise ValueError(f"warmup_steps must be >= 0, got {cfg.warmup_steps}")
+    if cfg.clip_grad_norm is not None and not cfg.clip_grad_norm > 0:
+        raise ValueError(f"clip_grad_norm must be > 0 (leave it unset for no clipping), got {cfg.clip_grad_norm}")
+    if not 0.0 <= cfg.cosine_floor <= 1.0:
+        raise ValueError(f"cosine_floor must be between 0 and 1, got {cfg.cosine_floor}")
     if cfg.resume is not None and not Path(cfg.resume).is_file():
         raise FileNotFoundError(f"resume checkpoint does not exist: {cfg.resume}")
     if cfg.model not in ("cnn", "transformer"):
@@ -298,6 +511,17 @@ def _check_cfg(cfg: TrainConfig) -> None:
             raise ValueError(f"patch must be >= 1, got {cfg.patch}")
         if cfg.group < 1:
             raise ValueError(f"group must be >= 1, got {cfg.group}")
+        if cfg.crop_size is not None and cfg.crop_size % cfg.patch != 0:
+            raise ValueError(
+                f"crop_size {cfg.crop_size} must be a multiple of patch {cfg.patch}; "
+                "the tokenizer drops the remainder and the head only pads it"
+            )
+        if cfg.pe_init_std <= 0:
+            raise ValueError(f"pe_init_std must be > 0, got {cfg.pe_init_std}")
+    if cfg.head_prior_bias and cfg.model != "transformer":
+        raise ValueError("--head-prior-bias applies only to --model transformer")
+    _check_tokenizer(cfg)
+    _check_head_skip(cfg)
 
 
 def _log_mode(path: Path, resume: bool) -> str:
@@ -307,13 +531,36 @@ def _log_mode(path: Path, resume: bool) -> str:
     return "w"
 
 
-def _save_last(path, model, optimizer, scheduler, scaler, epoch, best, best_epoch, stall, cfg, weights, use_amp):
-    """Resume checkpoint. ``best.pt`` stays the best weights only."""
+def _atomic_save(payload, path) -> None:
+    """``torch.save`` to a temporary file, then rename it over ``path``.
+
+    A session that dies during the write leaves the previous checkpoint
+    whole, never a truncated one that ``--resume`` cannot load.
+    """
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def _warmup_factor(step: int, warmup_steps: int) -> float:
+    """What optimizer step ``step`` (counting from 1) multiplies the scheduled rate by."""
+    if warmup_steps < 1:
+        return 1.0
+    return min(1.0, step / warmup_steps)
+
+
+def _save_last(path, model, optimizer, scheduler, scaler, epoch, step, best, best_epoch, stall, cfg, weights, use_amp):
+    """Resume checkpoint. ``best.pt`` stays the best weights only.
+
+    ``step`` is the number of optimizer steps taken so far, for the warmup.
+    """
     payload = {
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "scheduler": None if scheduler is None else scheduler.state_dict(),
         "epoch": epoch,
+        "step": step,
         "best_val_fg_miou": None if best_epoch is None else best,
         "best_epoch": best_epoch,
         "stall": stall,
@@ -323,7 +570,7 @@ def _save_last(path, model, optimizer, scheduler, scaler, epoch, best, best_epoc
     }
     if use_amp:
         payload["scaler"] = scaler.state_dict()
-    torch.save(payload, path)
+    _atomic_save(payload, path)
     print(f"saved {path}  (epoch {epoch})")
 
 
@@ -336,6 +583,19 @@ def _load_resume(path, model, optimizer, scheduler, scaler, device, use_amp) -> 
         raise KeyError(
             f"{path} has weights but no optimizer. Resume from last.pt "
             "(best.pt is the best weights only)."
+        )
+    # The skip changes the shape of head.fuse and adds head.skip. Say which
+    # flag is wrong before load_state_dict lists the keys.
+    saved_skip = any(key.startswith("head.skip.") for key in ckpt["model"])
+    if saved_skip != _has_head_skip(model):
+        if saved_skip:
+            raise RuntimeError(
+                f"{path} was trained with --head-skip and this run has no --head-skip. "
+                "Resume it with --head-skip."
+            )
+        raise RuntimeError(
+            f"{path} was trained without --head-skip and this run has --head-skip. "
+            "Resume it without the flag, or give the head-skip run its own --out-dir."
         )
     model.load_state_dict(ckpt["model"])
     optimizer.load_state_dict(ckpt["optimizer"])
@@ -363,8 +623,16 @@ def _load_resume(path, model, optimizer, scheduler, scaler, device, use_amp) -> 
         f"resumed {path}  finished epoch {finished}  "
         f"next epoch {finished + 1}  best val FG mIoU {shown}"
     )
+    if ckpt.get("step") is not None:
+        step = int(ckpt["step"])
+    else:
+        # A last.pt written before the harness counted optimizer steps.
+        # AdamW keeps its own count per parameter; it is the same number.
+        counts = [slot["step"] for slot in optimizer.state_dict()["state"].values() if "step" in slot]
+        step = max((int(value.item() if torch.is_tensor(value) else value) for value in counts), default=0)
     return {
         "start_epoch": finished + 1,
+        "step": step,
         "best": best,
         "best_epoch": best_epoch,
         "stall": int(ckpt.get("stall", 0)),
@@ -381,19 +649,34 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
     crops, and shuffle follow ``cfg.seed`` on their own.
     """
     _check_cfg(cfg)
+    # BatchNorm (the CNN) needs 2 or more images per training batch. The
+    # check reads the model too, so a BatchNorm model is caught whatever
+    # cfg.model says, before any data is read or any folder is made.
+    needs_two = cfg.model != "transformer" or _has_batchnorm(model)
+    if needs_two and cfg.batch_size < 2:
+        raise ValueError(
+            f"batch_size must be >= 2 so BatchNorm does not train on a batch of 1, got {cfg.batch_size}"
+        )
     set_seed(cfg.seed)
     device = resolve_device(cfg.device)
     model = model.to(device)
     out_dir = Path(cfg.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    train_ds = _split(cfg, "train", cfg.max_train_images, train=True)
-    val_ds = _split(cfg, "val", cfg.max_val_images, train=False)
-    if len(train_ds) < 2:
+    standardizer = _resolve_standardizer(cfg)
+
+    # augment=False: no flips, and a training crop is a center crop.
+    train_ds = _split(
+        cfg, "train", cfg.max_train_images, train=cfg.augment, standardizer=standardizer
+    )
+    val_ds = _split(
+        cfg, "val", cfg.max_val_images, train=False, standardizer=standardizer
+    )
+    if needs_two and len(train_ds) < 2:
         raise RuntimeError(
             "Need at least 2 training images. BatchNorm cannot train on a batch of 1."
         )
-    drop_last = _train_drop_last(len(train_ds), cfg.batch_size)
+    drop_last = needs_two and _train_drop_last(len(train_ds), cfg.batch_size)
     if drop_last:
         print(
             "train loader drop_last: leaving out 1 image "
@@ -408,7 +691,12 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = None
     if cfg.cosine:
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
+        # cosine_floor 0.0 gives eta_min 0.0, which is the scheduler's own default.
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=cfg.epochs, eta_min=cfg.lr * cfg.cosine_floor
+        )
+    elif cfg.cosine_floor > 0:
+        print("cosine_floor applies to the cosine schedule only; cosine is off, so it is ignored")
     use_amp = bool(cfg.amp) and device.type == "cuda"
     if cfg.amp and not use_amp:
         print(f"amp applies to cuda only; device is {device.type}, training in full precision")
@@ -419,9 +707,11 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
     best_epoch = None
     stall = 0
     start_epoch = 1
+    global_step = 0  # optimizer steps taken over the whole run, resumes included
     if cfg.resume:
         restored = _load_resume(cfg.resume, model, optimizer, scheduler, scaler, device, use_amp)
         start_epoch = restored["start_epoch"]
+        global_step = restored["step"]
         best = restored["best"]
         best_epoch = restored["best_epoch"]
         stall = restored["stall"]
@@ -429,14 +719,35 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
     n_params = count_parameters(model)
     limited = cfg.max_train_steps is not None or cfg.max_train_images is not None
     schedule = "cosine" if scheduler is not None else "constant"
+    if scheduler is not None and cfg.cosine_floor > 0:
+        schedule += f" (floor {cfg.lr * cfg.cosine_floor:.6g})"
+    clip_shown = "off" if cfg.clip_grad_norm is None else f"{cfg.clip_grad_norm:g}"
     print(f"{model.__class__.__name__} parameters: {n_params:,} ({n_params / 1e6:.3f}M)")
+    if isinstance(model, BandTransformer):
+        # Read from the model, not cfg, so the log names what is training:
+        # the fused model and its control differ only in this line and the count.
+        # A model object pickled before ``tokenizer=`` existed has no
+        # ``tokenizer_kind``. It can only be the band model.
+        print(
+            f"transformer  tokenizer {getattr(model, 'tokenizer_kind', 'band')}  "
+            f"blocks {model.depth_spectral}+{model.depth_spatial}  dim {model.dim}  "
+            f"heads {model.heads}  mlp_ratio {float(model.mlp_ratio)}  patch {model.patch}"
+        )
+        if _has_head_skip(model):
+            # Printed only when the skip is on, so a run without it logs
+            # the lines it always logged.
+            conv = model.head.skip[0]
+            print(f"head skip  on  1x1 conv {conv.in_channels}->{conv.out_channels} from the model input, at its resolution")
     print(
         f"device {device}  epochs {start_epoch}-{cfg.epochs}  batch {cfg.batch_size}  "
         f"lr {cfg.lr}  weight_decay {cfg.weight_decay}  schedule {schedule}  amp {'on' if use_amp else 'off'}"
     )
+    if cfg.warmup_steps > 0 or cfg.clip_grad_norm is not None:
+        print(f"warmup steps {cfg.warmup_steps} (done {min(global_step, cfg.warmup_steps)})  clip grad norm {clip_shown}")
     print(
         f"train images {len(train_ds)}  val images {len(val_ds)}  "
-        f"downsample {cfg.downsample}  crop {cfg.crop_size}  out {out_dir}"
+        f"downsample {cfg.downsample}  crop {cfg.crop_size}  "
+        f"augment {'on' if cfg.augment else 'off'}  out {out_dir}"
     )
     rounded = " ".join(f"{value:.3f}" for value in weights.detach().cpu().tolist())
     print(f"class weights ({cfg.weight_scheme}): {rounded}")
@@ -468,8 +779,19 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
             loss_sum = 0.0
             seen = 0
             steps = 0
+            # Training-set confusion counts from the predictions each step
+            # already makes: train mode, before that step's update. They lag
+            # the weights by up to one epoch, and with dropout or drop path
+            # on they read low. No extra forward pass; counted on the device.
+            train_counts = torch.zeros(NUM_CLASSES**2, dtype=torch.long, device=device)
+            # The rate the schedule set for this epoch. Warmup scales it per
+            # step and never writes it back: CosineAnnealingLR computes the
+            # next epoch's rate from the one it finds in the optimizer.
+            scheduled_lrs = [group["lr"] for group in optimizer.param_groups]
+            grad_norm_max = torch.zeros((), device=device)  # before clipping; read once per epoch
+            epoch_start = time.perf_counter()
             for cubes, masks in train_loader:
-                if cubes.shape[0] < 2:
+                if needs_two and cubes.shape[0] < 2:
                     raise RuntimeError(
                         f"training batch has {cubes.shape[0]} image(s); "
                         "BatchNorm needs at least 2. The train loader should have dropped this tail."
@@ -478,10 +800,23 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
                 masks = masks.to(device)
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                    loss = criterion(model(cubes), masks)
+                    logits = model(cubes)
+                    loss = criterion(logits, masks)
+                _count_pairs(train_counts, logits.detach(), masks)
                 scaler.scale(loss).backward()
+                if cfg.warmup_steps > 0:
+                    factor = _warmup_factor(global_step + 1, cfg.warmup_steps)
+                    for group, scheduled in zip(optimizer.param_groups, scheduled_lrs):
+                        group["lr"] = scheduled * factor
+                if cfg.clip_grad_norm is not None:
+                    # Under --amp the gradients are still scaled; clip the real ones.
+                    # unscale_ is a no-op when the scaler is off (cpu, mps, no --amp).
+                    scaler.unscale_(optimizer)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.clip_grad_norm)
+                    grad_norm_max = torch.maximum(grad_norm_max, grad_norm.detach())
                 scaler.step(optimizer)
                 scaler.update()
+                global_step += 1
                 loss_sum += float(loss.item()) * cubes.shape[0]
                 seen += cubes.shape[0]
                 steps += 1
@@ -490,6 +825,9 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
             if steps == 0:
                 raise RuntimeError("no training steps ran; check batch_size and the split size")
             train_loss = loss_sum / seen
+            train_cm = train_counts.cpu().numpy().reshape(NUM_CLASSES, NUM_CLASSES)  # the one copy per epoch
+            train_seconds = time.perf_counter() - epoch_start
+            train_score, train_iou = fg_miou_from_cm(train_cm)
             score, per_class = _evaluate(model, val_loader, device)
             epochs_ran = epoch
             record = {
@@ -498,7 +836,13 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
                 "val_fg_miou": None if math.isnan(score) else score,
                 "steps": steps,
                 "per_class_iou": per_class,
+                "train_fg_miou": None if math.isnan(train_score) else train_score,
+                "train_per_class_iou": _iou_payload(train_iou),
+                "train_seconds": round(train_seconds, 3),  # the training pass
+                "epoch_seconds": round(time.perf_counter() - epoch_start, 3),  # training + validation
             }
+            if cfg.clip_grad_norm is not None:
+                record["grad_norm_max"] = float(grad_norm_max.item())
             jsonl_file.write(json.dumps(record) + "\n")
             jsonl_file.flush()
             row = {
@@ -513,10 +857,12 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
             writer.writerow(row)
             csv_file.flush()
             shown = "nan" if math.isnan(score) else f"{score:.4f}"
+            train_shown = "nan" if math.isnan(train_score) else f"{train_score:.4f}"
             current_lr = optimizer.param_groups[0]["lr"]
             print(
                 f"epoch {epoch:02d}  steps {steps:4d}  lr {current_lr:.6g}  "
-                f"train_loss {train_loss:.4f}  val_fg_miou {shown}"
+                f"train_loss {train_loss:.4f}  train_fg_miou {train_shown}  val_fg_miou {shown}  "
+                f"{record['epoch_seconds']:.1f}s"
             )
 
             improved = math.isfinite(score) and score > best
@@ -524,7 +870,7 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
                 best = score
                 best_epoch = epoch
                 stall = 0
-                torch.save(
+                _atomic_save(
                     {
                         "model": model.state_dict(),
                         "epoch": epoch,
@@ -539,6 +885,10 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
                 print(f"saved {out_dir / 'best.pt'}  (epoch {epoch}, val FG mIoU {score:.4f})")
             else:
                 stall += 1
+            if cfg.warmup_steps > 0:
+                # Hand the schedule back its own rate (see scheduled_lrs above).
+                for group, scheduled in zip(optimizer.param_groups, scheduled_lrs):
+                    group["lr"] = scheduled
             if scheduler is not None:
                 scheduler.step()
             _save_last(
@@ -548,6 +898,7 @@ def train(model: nn.Module, cfg: TrainConfig) -> dict:
                 scheduler,
                 scaler,
                 epoch,
+                global_step,
                 best,
                 best_epoch,
                 stall,
@@ -586,7 +937,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--model",
         choices=["cnn", "transformer"],
         default="cnn",
-        help="cnn is MiniNetSeg. transformer is the band-token scaffold.",
+        help="cnn is MiniNetSeg. transformer is the band-token transformer (BandTransformer).",
     )
     parser.add_argument(
         "--depth-spectral",
@@ -626,11 +977,31 @@ def _build_parser() -> argparse.ArgumentParser:
         "--group",
         type=int,
         default=16,
-        help="Bands per tokenizer group (transformer). 224 / 16 = 14 groups.",
+        help=(
+            "Bands per tokenizer group (transformer). 224 / 16 = 14 groups. "
+            "No effect with --tokenizer collapsed."
+        ),
+    )
+    parser.add_argument(
+        "--tokenizer",
+        choices=["band", "collapsed"],
+        default="band",
+        help=(
+            "Transformer only. band is BandTokenizer (band-group tokens). collapsed mixes all bands "
+            "with a 1x1 conv before the patch embedding (one group): the band-collapsed control. "
+            "It needs --depth-spectral 0; with --depth-spatial 8 it matches the default model's "
+            "parameters (491,191 against 488,487). --group and --pe-init-std have no effect with it. "
+            "Give the control its own --out-dir: the default, runs/transformer, is the fused model's too."
+        ),
     )
     parser.add_argument("--data-root", default=None, help="Dataset folder. Default: the SW_ROOT environment variable.")
     parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Default: 4, or 2 with --smoke. The transformer may use 1; the CNN needs 2 or more.",
+    )
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--crop-size", type=int, default=None, help="Square crop after downsampling. Default: full image.")
@@ -679,9 +1050,35 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Stop each epoch after this many optimizer steps. Default: all, or 2 with --smoke.",
     )
     parser.add_argument(
+        "--no-aug",
+        action="store_true",
+        help="No training flips, and a center crop. For the overfit-one-batch check.",
+    )
+    parser.add_argument(
         "--no-cosine",
         action="store_true",
         help="Constant learning rate. The default is CosineAnnealingLR over --epochs.",
+    )
+    parser.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=0,
+        help=(
+            "Linear warmup over the first W optimizer steps (not epochs): step k uses "
+            "the scheduled rate times min(1, k / W). Default 0, no warmup."
+        ),
+    )
+    parser.add_argument(
+        "--clip-grad-norm",
+        type=float,
+        default=None,
+        help="Clip the global gradient norm of all parameters to this value before each step. Default: no clipping.",
+    )
+    parser.add_argument(
+        "--cosine-floor",
+        type=float,
+        default=0.0,
+        help="With cosine on, the learning rate never falls below --lr times this. Default 0, anneal to zero.",
     )
     parser.add_argument(
         "--amp",
@@ -694,6 +1091,43 @@ def _build_parser() -> argparse.ArgumentParser:
         help="last.pt from an interrupted run. Continues at the next epoch and appends the metrics log.",
     )
     parser.add_argument("--in-channels", type=int, default=224, help="Bands in the cube. Real data is 224.")
+    parser.add_argument(
+        "--standardize",
+        action="store_true",
+        help=(
+            "Per-band mean/std from the TRAIN split only, cached and applied to "
+            "train/val/test. Deviates from the paper's [0,1] scaling; see docs/INPUT-BLIND.md."
+        ),
+    )
+    parser.add_argument(
+        "--stats-path",
+        default=None,
+        help="Cache path for --standardize. Default: {out-dir}/band_stats.pt (not committed).",
+    )
+    parser.add_argument(
+        "--pe-init-std",
+        type=float,
+        default=1.0,
+        help=(
+            "IndexBandPE init scale (transformer). Default 1.0 matches today's N(0,1). "
+            "Try 0.02 with --standardize. No effect with --tokenizer collapsed (it has no IndexBandPE)."
+        ),
+    )
+    parser.add_argument(
+        "--head-prior-bias",
+        action="store_true",
+        help="Init SegHead classifier bias to log train class priors (transformer only).",
+    )
+    parser.add_argument(
+        "--head-skip",
+        action="store_true",
+        help=(
+            "Transformer only. Add the head's full-resolution spectral skip: a 1x1 conv from the input bands "
+            "to 16 channels, joined to the decoder map before the last two convs (4,112 more parameters at "
+            "224 bands). Off by default. A checkpoint resumes only with the setting it was trained with, "
+            "so give a head-skip run its own --out-dir."
+        ),
+    )
     parser.add_argument(
         "--smoke",
         action="store_true",
@@ -728,7 +1162,7 @@ def config_from_args(args: argparse.Namespace) -> TrainConfig:
     return TrainConfig(
         data_root=args.data_root,
         epochs=1 if smoke else args.epochs,
-        batch_size=2 if smoke else args.batch_size,
+        batch_size=args.batch_size if args.batch_size is not None else (2 if smoke else 4),
         lr=args.lr,
         weight_decay=args.weight_decay,
         crop_size=args.crop_size,
@@ -753,6 +1187,16 @@ def config_from_args(args: argparse.Namespace) -> TrainConfig:
         mlp_ratio=args.mlp_ratio,
         patch=args.patch,
         group=args.group,
+        augment=not args.no_aug,
+        warmup_steps=args.warmup_steps,
+        clip_grad_norm=args.clip_grad_norm,
+        cosine_floor=args.cosine_floor,
+        standardize=bool(args.standardize),
+        stats_path=args.stats_path,
+        pe_init_std=args.pe_init_std,
+        head_prior_bias=bool(args.head_prior_bias),
+        tokenizer=args.tokenizer,
+        head_skip=bool(args.head_skip),
     )
 
 
@@ -762,11 +1206,23 @@ def build_model(cfg: TrainConfig, in_channels: int = 224) -> nn.Module:
     The transformer size fields live on ``cfg``. ``in_channels`` is the CLI
     ``--in-channels`` value (real cubes are 224) and is the tokenizer's
     band count. CNN runs ignore the transformer size fields.
+
+    When ``cfg.head_prior_bias`` is set, the SegHead classifier bias is
+    initialised to ``log`` of the hyperspectral train class priors.
+
+    ``cfg.tokenizer`` picks the transformer's tokenizer. A combination
+    ``_check_cfg`` would refuse (``collapsed`` with spectral blocks, or
+    with the CNN) is refused here too, before anything is built.
+
+    ``cfg.head_skip`` builds the transformer with the head's spectral skip.
+    With the CNN it is refused here too.
     """
+    _check_tokenizer(cfg)
+    _check_head_skip(cfg)
     if cfg.model == "cnn":
         return MiniNetSeg(in_channels=in_channels)
     if cfg.model == "transformer":
-        return BandTransformer(
+        model = BandTransformer(
             depth_spectral=cfg.depth_spectral,
             depth_spatial=cfg.depth_spatial,
             dim=cfg.dim,
@@ -776,7 +1232,13 @@ def build_model(cfg: TrainConfig, in_channels: int = 224) -> nn.Module:
             n_bands=in_channels,
             group=cfg.group,
             patch=cfg.patch,
+            pe_init_std=cfg.pe_init_std,
+            tokenizer=cfg.tokenizer,
+            head_skip=cfg.head_skip,
         )
+        if cfg.head_prior_bias:
+            init_seg_head_prior_bias(model.head, HYPER_LT_TRAIN_PIXEL_COUNTS)
+        return model
     raise ValueError(f"model must be 'cnn' or 'transformer', got {cfg.model!r}")
 
 

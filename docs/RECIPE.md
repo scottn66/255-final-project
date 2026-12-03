@@ -1,28 +1,29 @@
 # SpectralWaste: training recipe for a small from-scratch spectral–spatial transformer
-**DATA-255 Group 1** (Scott, Surya, Tim, Prakhar, Yash) · Written Tue Oct 6, 2026 · Due Sun Oct 18 · v1 training starts Mon Oct 20
-**Feeds:** WP5 (band tokens + PE), WP6 (blocks + seg head), WP7 (v1 training + tuning). It uses the WP3 harness and the WP4 CNN control.
+
+Written October 6, 2026, before the transformer was trained. The runs that were carried out are screening runs and did not use every setting below; each row of [`RESULTS.md`](RESULTS.md) lists its own flags.
+
 **What this is:** cited guidance with defaults and sweep ranges. It is not model code. The pseudo-config is a spec, not an implementation.
 
-> **Claim guard (from CLAIM.md):** Phase 1 is a *minimal* from-scratch band-token transformer on HSI only, scored on the official 514/167/171 split by FG mIoU over classes 1–6. The bars are **MiniNet-v2 HYPER 52.8** and **SegFormer-B0 HYPER 54.3**. **CMX-B0 58.2 is RGB+HSI and is context only.** Dual-path fusion with cross-attention (SSFT-style) is Phase 2, and INT8 is Phase 3. λ/wavelength PE is technique adoption, not the novelty. A v1 below 52.8 is a normal result for a from-scratch model trained on 514 images.
+**Scope.** A minimal from-scratch band-token transformer on HSI only, scored on the official 514/167/171 split by FG mIoU over classes 1–6. The published HSI-only numbers on this dataset are **MiniNet-v2 HYPER 52.8** and **SegFormer-B0 HYPER 54.3**. **CMX-B0 58.2 is RGB+HSI.** All three are cited as context. They are not comparable to our validation numbers: they come from 200 epochs with rotations, and the released code scores the test split. Wavelength (λ) positional encoding, where used, is an adopted technique and not a contribution of this project.
 
-**Legend:** **[E]** marks an evidence-based default (cited paper, or the SpectralWaste repo/paper itself). **[J]** marks our judgment call. A [J] is reasoned but untested on this dataset, so WP7 should treat it as a hypothesis.
+**Legend:** **[E]** marks an evidence-based default (cited paper, or the SpectralWaste repo/paper itself). **[J]** marks our judgment call. A [J] is reasoned but untested on this dataset, so treat it as a hypothesis.
 
 ---
 
 ## 0. Top-line v1 config (one table)
 
-| Knob | **v1 default** | WP7 sweep (small) | Basis |
+| Knob | **v1 default** | Sweep (small) | Basis |
 |---|---|---|---|
 | Input | `hyper` 224×256×256, target `labels_hyper_lt`, native 256² (no downsampling) | — | [E] paper/repo protocol |
 | Input norm | per-band z-score from **train** stats | none (raw [0,1], as in repo) | [J] |
 | Band-group size *g* | **16 bands/token → G = 14 spectral tokens** (≈57 nm each) | {8, 16, 32} | [E] grouping precedent (SpectralFormer, SatMAE); size is [J] |
 | Spatial patch *P* | **8×8 → 32×32 = 1024 patch tokens** | {8, 16}; 4 only with SR-attention | [J], from the compute math in §1 |
-| Tokenizer | shared linear patch-embed per band group (`Conv2d(g→D, k=P, s=P)` applied to each group) | 1×1-conv 224→32 reduction, then same backbone; PCA-3 control | [E] ViT patch embed; ChannelViT shared per-channel embed |
+| Tokenizer | shared linear patch-embed per band group (`Conv2d(g→D, k=P, s=P)` applied to each group) | 1×1-conv 224→16 reduction (`--tokenizer collapsed`, 0 spectral + 8 spatial blocks), then same backbone; PCA-3 control | [E] ViT patch embed; ChannelViT shared per-channel embed |
 | Encoder | **2 spectral blocks** (attention over the G group tokens inside each patch) → mean-pool over G → **6 spatial blocks** (attention over the 1024 patch tokens) | spectral {1,2}, spatial {4,6} | [J] factorized design (TimeSformer/axial precedent) |
 | Width / heads / MLP | **D = 64, 4 heads, MLP ratio 4, pre-LN** | D {64, 96}; heads {2, 4}; ratio {2, 4} | [E] SSFT uses D=64, 4 heads; ratio 4 per ViT/SegFormer |
 | Params | **≈0.49 M** (table in §2) | stay ≤ ~0.6 M; report the count | [E] SSFT 0.516 M, MiniNet HYPER 0.585 M |
 | Positional | spatial: fixed 2D sin-cos (0 params); spectral: learned group embedding (G×D) | + Mix-FFN 3×3 depthwise conv; LESSViT λ-RoPE (optional, cite-only) | [E] SegFormer, SSFT, ChannelViT |
-| Seg head | 1×1 D→32 → 2× (bilinear ×2 + 3×3 conv) to 128² → bilinear ×2 → concat full-res 1×1 spectral skip (224→16) → 1×1 48→32 → 1×1 → 7 logits (~26 k params, dropout 0.1) | with/without skip (**required ablation**) | [J]; dropout 0.1 [E] repo SegFormer head |
+| Seg head | 1×1 D→32 → 2× (bilinear ×2 + 3×3 conv) to 128² → bilinear ×2 → concat full-res 1×1 spectral skip (224→16) → 1×1 48→32 → 1×1 → 7 logits (~26 k params, dropout 0.1). The skip is implemented as `--head-skip`, off by default; head dropout is 0 in the code. | with/without skip (**required ablation**) | [J]; dropout 0.1 [E] repo SegFormer head |
 | Augment | paper's aug: **rot ±30° + H/V flips**, plus lossless rot90. Mask fill = **ignore 255** | + gain ×U(0.9,1.1); + band-group dropout; + random resized crop | [E] paper; fill fix [J] |
 | Regularization | stochastic depth **0.1** (linear over depth), dropout 0, label smoothing 0 | drop-path {0.1, 0.2}; LS {0, 0.05, 0.1} | [E] DeiT, repo SegFormer-B0 config |
 | Optimizer | **AdamW, peak LR 1e-3**, β=(0.9, 0.999), **wd 0.05** (no wd on norms/biases/embeddings) | LR {5e-4, 1e-3, 2e-3}; wd {0.01, 0.05, 0.1} | [E] repo SegFormer LR; DeiT wd |
@@ -48,7 +49,7 @@ loss:   {ce_weights: median_freq(labels_hyper_lt_train, exp=0.12), dice: {classe
 
 ## 1. Spectral tokenization, patch size, resolution
 
-**What the published bars did (reference).** From the paper (§V-A) and the repo (`scripts/train_model.py`, `models/__init__.py`, `datasets/spectralwaste.py`, commit 77289f5):
+**What the published models did (reference).** From the paper (§V-A) and the repo (`scripts/train_model.py`, `models/__init__.py`, `datasets/spectralwaste.py`, commit 77289f5):
 
 | | MiniNet-v2 HYPER (52.8) | SegFormer-B0 HYPER (54.3) |
 |---|---|---|
@@ -70,11 +71,11 @@ The repo loads **no pretrained weights** for SegFormer or MiniNet (the `init_wei
 | **16** | **14** | **66 k** | **8.1** |
 | 32 | 7 | 131 k | 6.6 |
 
-\*Our own formula estimate for D=64, 2+6 blocks, counting FLOPs as 2×MACs (the paper measured with `torch.profiler`). Reference points: SegFormer-B0 HYPER 6.35, MiniNet HYPER 3.43. **This matters for Phase 3 latency:** P=16 drops the default to ~3.9 GFLOPs.
+\*Our own formula estimate for D=64, 2+6 blocks, counting FLOPs as 2×MACs (the paper measured with `torch.profiler`). Reference points: SegFormer-B0 HYPER 6.35, MiniNet HYPER 3.43. P=16 drops the default to ~3.9 GFLOPs.
 
-**Reduce first? [E].** PCA-3 barely hurt SegFormer-B0 in the paper (HYPER3 53.5 vs HYPER 54.3; MiniNet 49.0 vs 52.8). Keep PCA-3 or a learned 1×1 conv (224→32) as a **control**, not the default, because band tokens are the Phase-1 deliverable. Gotchas: `hyper_pca3/` is **not in the Zenodo zip**. `dim_reduction.py` fits PCA on the first 100 files from an *unsorted* `iterdir()`, and by default its scores are not normalized. If you build it, sort the files, fit on train only, and standardize.
+**Reduce first? [E].** PCA-3 barely hurt SegFormer-B0 in the paper (HYPER3 53.5 vs HYPER 54.3; MiniNet 49.0 vs 52.8). Keep PCA-3 or a learned 1×1 conv (224→16) as a **control**, not the default, because band tokens are the thing under test. The control is built with 224→16, not 32: `CollapsedTokenizer` with 0 spectral + 8 spatial blocks has 491,191 parameters against 488,487 for the fused model. With 224→32 it would have 560,327, 14.7% more. Gotchas: `hyper_pca3/` is **not in the Zenodo zip**. `dim_reduction.py` fits PCA on the first 100 files from an *unsorted* `iterdir()`, and by default its scores are not normalized. If you build it, sort the files, fit on train only, and standardize.
 
-**Patch size and resolution [J].** Keep the native 256², because the thin classes (video_tape, filament) vanish when downsampled. At P=8 the spatial sequence is 1024 tokens. Attention there costs about 4 MB per image per layer in fp16 at 2–4 heads, so batch 8 fits on a 16 GB T4. P=4 (4096 tokens, 16× the attention memory) needs SegFormer-style spatial-reduction attention (R=4) or windows. P=16 is the cheap or Phase-3-friendly option. Expect it to cost thin-class IoU unless the decoder skip is kept.
+**Patch size and resolution [J].** Keep the native 256², because the thin classes (video_tape, filament) vanish when downsampled. At P=8 the spatial sequence is 1024 tokens. Attention there costs about 4 MB per image per layer in fp16 at 2–4 heads, so batch 8 fits on a 16 GB T4. P=4 (4096 tokens, 16× the attention memory) needs SegFormer-style spatial-reduction attention (R=4) or windows. P=16 is the cheap option. Expect it to cost thin-class IoU. The decoder skip is the planned guard. It is not shown to work yet. In the 60-epoch P=8 screens with `--head-skip`, `video_tape` reads 0.071 at the best epoch and `filament` reads 0.000 in both models (`docs/RESULTS.md`, one seed, validation only).
 
 ## 2. Width, depth, heads, MLP ratio under ~0.5 M
 
@@ -94,32 +95,32 @@ Why D=64, 4 heads [E]: this is SSFT's exact setting for HSI at 0.516 M. MLP rati
 
 ## 3. Positional / wavelength encoding
 
-- **Spatial [E]:** fixed 2D sin-cos has zero params and nothing to overfit. SegFormer shows that segmentation can drop PE in favour of **Mix-FFN** (a 3×3 depthwise conv inside the FFN), with less sensitivity to resolution. CPVT (Chu et al.) makes the same argument. Mix-FFN is WP7's first locality knob.
+- **Spatial [E]:** fixed 2D sin-cos has zero params and nothing to overfit. SegFormer shows that segmentation can drop PE in favour of **Mix-FFN** (a 3×3 depthwise conv inside the FFN), with less sensitivity to resolution. CPVT (Chu et al.) makes the same argument. Mix-FFN is the first locality knob to try when tuning.
 - **Spectral [E]:** a learned per-group embedding (G×D), as in SSFT's learned channel embedding and ChannelViT.
-- **λ-aware PE (optional, cite-only):** LESSViT's SSRoPE uses each band's centre wavelength. With one FX17, the wavelength table is fixed, so a learned group embedding carries the same information. Use λ-PE only if the team wants the cite-not-invent demo. **It is not the novelty.**
+- **λ-aware PE (optional, cite-only):** LESSViT's SSRoPE uses each band's centre wavelength. With one FX17, the wavelength table is fixed, so a learned group embedding carries the same information. λ-PE is optional and would be an adopted, cited technique. **It is not a contribution of this project.**
 
 ## 4. Small-data regularization (514 images)
 
 - **Prefer augmentation to model regularization [E].** Steiner et al.: when data is small, almost every AugReg setting helps, and augmentation helps more often than dropout or stochastic depth. **Caveat [E]:** on HSI *classification*, SSFT found every tested augmentation (flip, rotate, crop, band-block drop, gain/offset, shading) slightly *hurt* overall. HSI augmentations must respect the sensor physics (Nalepa et al.).
-- **v1 = paper's geometric augmentation (rot ±30°, H/V flips) plus rot90** [E]. Fix [J]: torchvision's `RandomRotation` fills with 0. That turns rotated-in corners into **background labels**, and 0 is out of distribution for the cube (P0 sample min ≈ 0.104). Fill the mask with **255 = ignore** via the v2 per-type `fill` dict.
-- **WP7, add only if train ≫ val:** global gain ×U(0.9, 1.1) for illumination; **band-group dropout** (drop 1–2 group tokens, p=0.2). ChannelViT's hierarchical channel sampling is the precedent and was a strong regularizer there. Random resized crop with scale [0.5, 1]→256 is standard for SegFormer but was the worst augmentation in SSFT. All three are [J] on this data.
+- **v1 = paper's geometric augmentation (rot ±30°, H/V flips) plus rot90** [E]. Fix [J]: torchvision's `RandomRotation` fills with 0. That turns rotated-in corners into **background labels**, and 0 is out of distribution for the cube (minimum over sampled cubes ≈ 0.104). Fill the mask with **255 = ignore** via the v2 per-type `fill` dict.
+- **Tuning, add only if train ≫ val:** global gain ×U(0.9, 1.1) for illumination; **band-group dropout** (drop 1–2 group tokens, p=0.2). ChannelViT's hierarchical channel sampling is the precedent and was a strong regularizer there. Random resized crop with scale [0.5, 1]→256 is standard for SegFormer but was the worst augmentation in SSFT. All three are [J] on this data.
 - **Stochastic depth 0.1 [E]** (Huang et al.; DeiT; the repo's own SegFormer-B0 used drop_path 0.1). **Dropout 0** in blocks (DeiT), 0.1 before the classifier (repo head).
 - **Weight decay 0.05 [E]** (DeiT, decoupled per Loshchilov & Hutter). Steiner's ranges are 0.03–0.1.
-- **Label smoothing 0 in v1, sweep 0.05/0.1 [J].** The LT labels are noisy (79.6% agreement ceiling), and Lukasik et al. show smoothing is competitive with loss correction under label noise. It interacts with class weights, so add it in WP7 only.
-- **Hybrid conv stem [E for optimization].** Xiao et al.: a small stride-2 3×3 conv stem makes ViTs converge faster and much less sensitive to LR/wd. Lee et al. (SPT + LSA) add locality for small datasets. SSFT's ablation says spatial modeling contributed most. It is **not in v1**, to keep the Phase-1 "band-token transformer" clean, and it is the top fix if v1 underfits (§7).
+- **Label smoothing 0 in v1, sweep 0.05/0.1 [J].** The LT labels are noisy (79.6% agreement ceiling), and Lukasik et al. show smoothing is competitive with loss correction under label noise. It interacts with class weights, so add it only when tuning.
+- **Hybrid conv stem [E for optimization].** Xiao et al.: a small stride-2 3×3 conv stem makes ViTs converge faster and much less sensitive to LR/wd. Lee et al. (SPT + LSA) add locality for small datasets. SSFT's ablation says spatial modeling contributed most. It is **not in v1**, so that v1 stays a plain band-token transformer, and it is the top fix if v1 underfits (§7).
 
 ## 5. Optimizer, schedule, batch, epochs, precision, stopping
 
 - **AdamW, LR 1e-3 [E for this dataset].** The repo trained 4 M-param SegFormer-B0 from scratch with AdamW at 1e-3 and batch 12, at a nearly constant LR. Do **not** use DeiT's linear rule (5e-4 × bs/512 ≈ 8e-6 at bs 8). It targets 1024-image batches.
 - **Warmup 5 epochs then cosine to 1e-5 [E]** (DeiT; Goyal et al. on warmup; SGDR cosine). Step per iteration (~65 iter/epoch at bs 8).
-- **Batch 8, 200 epochs [E]** (paper: 200 epochs; SSFT: bs 8). For WP7 screening, run 60-epoch screens and only run finalists to 200 [J].
+- **Batch 8, 200 epochs [E]** (paper: 200 epochs; SSFT: bs 8). For screening, run 60-epoch screens and only run finalists to 200 [J].
 - **Mixed precision [E]** (Micikevicius et al.). Colab T4s have no bf16 tensor cores, so use fp16 with GradScaler there. Upcast attention logits to fp32 before softmax [J]. **Grad clip at norm 1.0 [E]** (ViT, Steiner).
 - **Selection [E]:** evaluate val FG mIoU every epoch and keep the best checkpoint (repo practice). Patience 40 with a 60-epoch minimum [J], because cosine runs often improve late. Run test **once**, on the best-val checkpoint. **Final table numbers: 3 seeds, mean ± sd** (SSFT practice). The paper reports one number per model, and its seed variance is unknown.
 - **I/O note [J]:** a uint16 train epoch is about 15 GB of reads. Convert the TIFFs once to per-split uint16 `.npy` memmaps on Colab local disk, and cast to float on the GPU.
 
 ## 6. Loss for the rare class 5 (filament)
 
-Train pixels in `labels_hyper_lt` (TEAM-PLAN/P0): bg 81.97%, film 5.40%, basket 3.15%, cardboard 0.65%, video_tape 1.18%, **filament 0.098% (33,101 px)**, bag 7.55%. Weights are `(median/count)^exp` with median = 1,060,150:
+Train pixels in `labels_hyper_lt`: bg 81.97%, film 5.40%, basket 3.15%, cardboard 0.65%, video_tape 1.18%, **filament 0.098% (33,101 px)**, bag 7.55%. Weights are `(median/count)^exp` with median = 1,060,150:
 
 | exp | bg | film | basket | cardb. | v_tape | **filament** | bag |
 |---|---|---|---|---|---|---|---|
@@ -127,11 +128,11 @@ Train pixels in `labels_hyper_lt` (TEAM-PLAN/P0): bg 81.97%, film 5.40%, basket 
 | 0.5 | 0.196 | 0.763 | 1.000 | 2.192 | 1.633 | 5.659 | 0.646 |
 | 1.0 (Eigen & Fergus) | 0.038 | 0.583 | 1.000 | 4.805 | 2.667 | 32.03 | 0.417 |
 
-**Honest note:** at exp 0.12, weights from the RGB counts differ from the hyper_lt weights by **< 1%** (e.g. filament 1.525 vs 1.516). Swapping in hyper_lt counts is a *protocol-correctness* fix, worth one sentence on the slide. It does not move the score much. **The exponent is the real lever.**
+**Note:** at exp 0.12, weights from the RGB counts differ from the hyper_lt weights by **< 1%** (e.g. filament 1.525 vs 1.516). Swapping in hyper_lt counts is a *protocol-correctness* fix. It does not move the score much. **The exponent is the real lever.**
 
-**Default: CE (hyper_lt weights, exp 0.12, ignore 255) + soft Dice over classes 1–6, weight 1.0 [E general, J here].** Compute Dice over the batch and skip classes absent from both prediction and target. CE+Dice is nnU-Net's default across many segmentation datasets. Ma's loss survey concludes compound losses are the more robust choice for imbalance. Dice (Milletari et al.) directly counters the 82% background. Use the same loss for the WP4 CNN control so the comparison stays fair. Run CE-only once if you want exact paper-protocol parity.
+**Default: CE (hyper_lt weights, exp 0.12, ignore 255) + soft Dice over classes 1–6, weight 1.0 [E general, J here].** Compute Dice over the batch and skip classes absent from both prediction and target. CE+Dice is nnU-Net's default across many segmentation datasets. Ma's loss survey concludes compound losses are the more robust choice for imbalance. Dice (Milletari et al.) directly counters the 82% background. Use the same loss for the CNN control so the comparison stays fair. Run CE-only once if you want exact paper-protocol parity.
 
-**Alternatives (WP7):**
+**Alternatives (tuning):**
 - **Lovász-softmax** (Berman et al.) is a convex surrogate of per-class IoU. Berman et al. note that batch IoU ≠ dataset mIoU and compute it only over classes present in the batch. Best used as a **fine-tune for the last 30–50 epochs** [J].
 - **Focal γ=2** (Lin et al.) down-weights easy background pixels.
 - Raise the CE weight exponent to 0.5.
@@ -155,10 +156,9 @@ Train pixels in `labels_hyper_lt` (TEAM-PLAN/P0): bg 81.97%, film 5.40%, basket 
    │    b. CE weight exp 0.12→0.5; then Lovász fine-tune or focal γ=2
    └─ UNSTABLE (spikes/NaN, val swings > ±5):
         lower LR, warmup 10, fp32 softmax, QK-LayerNorm [Dehghani et al.], confirm pre-LN
-2. Tokenizer check: same backbone on a 1×1-conv 224→32 reduction (or PCA-3).
-   If reduction beats band tokens by > 2 pts → band grouping is the bottleneck: try g = 8 / 32. Report it honestly.
-3. Stop rule (~Nov 1): freeze the best run and report the honest gap (TEAM-PLAN: < 52.8 is normal).
-   The locality fixes carry into Phase 2 as SSFT's spatial-conv branch.
+2. Tokenizer check: same backbone on a 1×1-conv 224→16 reduction (or PCA-3). 16, not 32, keeps the parameters matched (§1).
+   If reduction beats band tokens by > 2 pts → band grouping is the bottleneck: try g = 8 / 32. Report it.
+3. Stop rule: freeze the best run and report the gap to the published numbers as measured.
 ```
 
 Per-class expectations from the paper (HYPER, LT labels): filament 30.5 (MiniNet) / 33.1 (SegFormer); video_tape 28.8 / 21.9; cardboard 78.8 / 85.2. Single-digit thin-class IoU means step 1's thin-class branch applies.
@@ -168,15 +168,15 @@ Per-class expectations from the paper (HYPER, LT labels): filament 30.5 (MiniNet
 1. **Overfit one batch:** 2–4 train images, no aug, no regularization, constant LR. Train FG mIoU should exceed ~95% within a few hundred steps (Karpathy's "overfit one batch"). If it doesn't, the model/loss/labels are wired wrong.
 2. **Shapes:** logits are (B, 7, 256, 256), masks are (B, 256, 256) int64 in {0…6, 255}. Eval uses `model.eval()` and no aug.
 3. **Mask–cube alignment after aug:** overlay one augmented sample in false colour (repo uses bands 134/170/200) and confirm the ignore-255 corners.
-4. **Metric:** reported mIoU = `IoU[1:].mean()` (bg excluded). P0's `miou.py` matches torchmetrics to <1e-6. An all-background predictor must score FG mIoU = 0.
+4. **Metric:** reported mIoU = `IoU[1:].mean()` (bg excluded). The foreground mIoU implementation was checked against torchmetrics (agreement to <1e-6). An all-background predictor must score FG mIoU = 0.
 5. **Class weights** printed at startup equal the §6 hyper_lt values. Normalization stats and any PCA are fit on **train only**.
 6. **Per-class IoU (all 6 FG plus bg) logged every epoch**, with a val confusion matrix saved for the best checkpoint.
 7. Param count printed and in the results CSV, alongside the CNN control's count.
-8. Required ablations in the table: with/without decoder skip; spectral-only (0 spatial blocks). The second becomes the Phase-2 spectral-only row.
+8. Required ablations in the table: with/without decoder skip; spectral-only (0 spatial blocks).
 9. Test evaluated once per final config. 3 seeds for the reported row.
-10. The results slide says HYPER-only and labels_hyper_lt weights, and lists CMX-B0 58.2 as RGB+HSI context.
+10. Any results table states HYPER-only input and labels_hyper_lt class weights, and lists CMX-B0 58.2 as RGB+HSI context.
 
-**Attention implementation (resolved 2026-10-06):** Built-in PyTorch pieces are OK per Jeong (as relayed by Scott), with customization preferred. `F.scaled_dot_product_attention` is fine inside our own QKV block. The model we report uses our own tokenizer and `src/sw/attention.py`, and `nn.TransformerEncoderLayer` stays a starting point and comparison row (see `docs/PLAN.md`).
+**Attention implementation:** attention is written from `nn.Linear` and softmax in `src/sw/attention.py`. The reported model does not use `nn.MultiheadAttention`, `nn.TransformerEncoderLayer` or a library ViT block.
 
 ---
 
@@ -213,4 +213,4 @@ Per-class expectations from the paper (HYPER, LT labels): filament 30.5 (MiniNet
 - Lin et al., *Focal Loss for Dense Object Detection*, ICCV 2017. [arXiv:1708.02002](https://arxiv.org/abs/1708.02002)
 - Karpathy, *A Recipe for Training Neural Networks* (blog, 2019): https://karpathy.github.io/2019/04/25/recipe/
 
-**Not verified / estimates:** our GFLOPs and param numbers come from formulas, not a built model, so WP5/WP6 should re-measure. Colab wall-clock per epoch is not estimated. Seed variance of the published bars is unknown. "SegFormer-B0 was trained from scratch" is inferred from the released code, not stated in the paper.
+**Not verified / estimates:** our GFLOPs and param numbers come from formulas, not a built model, unless a line says otherwise (§1 gives built counts for the fused model and its control; `docs/RESULTS.md` has the count for every run). Colab wall-clock per epoch is not estimated. Seed variance of the published numbers is unknown. "SegFormer-B0 was trained from scratch" is inferred from the released code, not stated in the paper.
