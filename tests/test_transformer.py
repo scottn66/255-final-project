@@ -1,7 +1,6 @@
 """Contracts for the band-token transformer.
 
 Every module is filled in, so nothing is ``xfail`` any more.
-``docs/TRANSFORMER-TODO.md`` says which tests go with which piece.
 
 ``SpatialPE``, ``SpatialBlock`` and ``SegHead`` are tested on values, not
 only shapes: hand-computed sin-cos codes, functional-only references for

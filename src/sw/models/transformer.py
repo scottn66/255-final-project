@@ -10,8 +10,7 @@ modules, not the composition in ``BandTransformer.forward``.
 
 Attention inside the blocks has to be ``sw.attention`` (our ``nn.Linear``
 and softmax). Do not call nn.MultiheadAttention or drop in a library ViT
-block. Suggested owners and the order to fill the bodies are in
-``docs/TRANSFORMER-TODO.md``.
+block.
 """
 
 from __future__ import annotations

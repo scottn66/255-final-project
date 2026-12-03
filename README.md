@@ -1,36 +1,80 @@
-# SpectralWaste segmentation — DATA 255 Group 1
+# Does attention over spectral bands help?
 
-**Group 1 (Scott, Surya, Tim, Prakhar, Yash).** We segment jam objects on a recycling line using the SpectralWaste hyperspectral dataset ([Casao et al., IROS 2024](https://arxiv.org/abs/2403.18033)). That's 224 bands from 900 to 1700 nm, 6 object classes plus background, and the official 514/167/171 split. We build a small spectral–spatial transformer from scratch in three phases: (1) a minimal transformer that segments the hyperspectral images, (2) spectral–spatial fusion with ablations, and (3) INT8 quantization for portable or NPU deployment, where we measure how much mIoU drops. We report mIoU over the 6 object classes. Our bar is the published hyperspectral-only results, MiniNet-v2 at 52.8 and SegFormer-B0 at 54.3. CMX-B0's 58.2 uses RGB and hyperspectral together, so we cite it as context, not as a target. Topic approved by Jeong; confirmed verbally with Mamta.
+**DATA 255, Group 1, San José State University.** Scott Nelson, Surya Reddy, Tim Wada, Prakhar Kumar Singh, Yash Shevkar.
 
-## Start here
+We segment waste objects on a recycling line with the SpectralWaste hyperspectral dataset ([Casao et al., IROS 2024](https://arxiv.org/abs/2403.18033)): 224 bands from 900 to 1700 nm, six object classes plus background, and the official 514 / 167 / 171 split. The question is whether self-attention over groups of spectral bands, applied before attention over space, helps a small segmentation model trained from scratch.
+
+We built three models to answer it:
+
+- **Band-token transformer** (488,487 parameters). It splits the 224 bands into 14 groups of 16, embeds each group of each 8 × 8 tile as a token, attends across the 14 tokens of a tile, averages them, and then attends across the 1,024 tiles. Attention is written from `nn.Linear` and softmax in `src/sw/attention.py`. No pretrained weights.
+- **Band-collapsed control** (491,191 parameters). It mixes all bands with a 1 × 1 convolution first and has no spectral attention. It is matched to the band-token model in parameter count, head, position code, data and recipe.
+- **CNN control** (571,879 parameters). A U-Net-style convolutional encoder-decoder of our own. It is not MiniNet-v2.
+
+## Result
+
+Validation split, full resolution, 60 epochs, one seed per run. Values are fractions of foreground mean IoU over the six object classes.
+
+| Model | Parameters | Best epoch | Mean of last 10 epochs | Filament |
+|---|---|---|---|---|
+| Band-token | 488,487 | 0.321 | 0.299 | 0.000 |
+| Band-collapsed control | 491,191 | 0.332 | 0.320 | 0.000 |
+| Band-token + head skip | 492,599 | 0.328 | 0.307 | 0.000 |
+| Control + head skip | 495,303 | 0.343 | 0.303 | 0.000 |
+| CNN control (learning rate 1e-3) | 571,879 | 0.463 | 0.408 | 0.212 |
+
+The band-token model scored below its control in three of four readings, by one to two points. With one seed we cannot separate that from noise, so we read it as no measured gain from spectral attention at this size and schedule.
+
+The CNN control scored higher, but it is not a matched comparison: it trained at learning rate 1e-3 against 3e-4 for the transformers, has 15 to 17 percent more parameters, and its last ten epochs range from 0.270 to 0.463.
+
+These numbers are not comparable to the published 52.8 (MiniNet-v2) and 54.3 (SegFormer-B0). Those come from 200 epochs with rotations, and the released code scores the test split. We did not score the test split.
+
+Every row, its notebook, commit and caveats are in [`docs/RESULTS.md`](docs/RESULTS.md).
+
+## Run it
 
 ```bash
 git clone https://github.com/scottn66/255-final-project.git
 cd 255-final-project
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-bash scripts/get_data.sh
-export SW_ROOT="$PWD/data/spectralwaste_segmentation"
+PYTHONPATH=src pytest -q
 ```
 
-Train the CNN control with `PYTHONPATH=src python -m sw.train --smoke` (two CPU steps). A real run is `PYTHONPATH=src python -m sw.train --epochs 30 --batch-size 4 --out-dir runs/cnn` on a Colab GPU. Disk layout and resume are in [`docs/COLAB.md`](docs/COLAB.md).
+The tests use synthetic cubes and need no data. To train, download the dataset (about 24 GB unpacked) and point `SW_ROOT` at it:
 
-On Colab, skip the virtualenv and run that download in the notebook. The unpacked set is about 24 GB, so download it there instead of through Drive. Then open `notebooks/01_look_at_the_data.ipynb` and `notebooks/02_pipeline_smoke_test.ipynb`.
+```bash
+bash scripts/get_data.sh
+export SW_ROOT="$PWD/data/spectralwaste_segmentation"
+PYTHONPATH=src python -m sw.train --smoke
+```
 
-Outputs are saved, so you can read them on GitHub before downloading the data. The committed notebooks show outputs from a real-data run on Oct 6, 2026; re-run them with `SW_ROOT` set to refresh.
+The full-resolution runs in the table were launched from `notebooks/09_fullres_fused_vs_control.ipynb` and `notebooks/10_fullres_head_skip.ipynb` on Colab. Setup, the exact commands and resume are in [`docs/COLAB.md`](docs/COLAB.md).
 
 ## Repo map
 
-- [`docs/PLAN.md`](docs/PLAN.md) — work packages, owners, timeline
-- [`docs/RESULTS.md`](docs/RESULTS.md) — validation scores
-- [`docs/RECIPE.md`](docs/RECIPE.md) — cited recipe for the from-scratch band-token transformer
-- `scripts/get_data.sh` — download the Zenodo zip and check its md5
-- `notebooks/` — look at one cube, then a one-batch smoke test
-- `src/sw/` — dataset loader, FG-only mIoU, from-scratch attention / wavelength-encoding building blocks, the CNN control, and `python -m sw.train`
-- `tests/` — run `pytest -q`
+- `src/sw/` — dataset loader, foreground mIoU, from-scratch attention, band tokenizer, transformer, CNN control, training harness, skip probe
+- `tests/` — `pytest -q`
+- `notebooks/` — data walk-through (01, 02), CNN training (03), model figures (05), training gates (06, 07), the three-model screen (08), the full-resolution runs (09, 10), and Yash's two Colab screening notebooks
+- [`docs/RESULTS.md`](docs/RESULTS.md) — every run, with its log or notebook and its caveats
+- [`docs/RECIPE.md`](docs/RECIPE.md) — the training recipe and the sources behind it
+- [`docs/COLAB.md`](docs/COLAB.md) — how to run on Colab
+- [`docs/INPUT-BLIND.md`](docs/INPUT-BLIND.md) — why the first transformer runs predicted background only, and the fix
+- `docs/logs/` — run logs that are not stored in a notebook
 
-## How we work
+## Data notes
 
-One branch per work package, small pull requests, one teammate review. Never commit the dataset, its images, zips, or checkpoints. The loader reads the data path from `SW_ROOT`.
+- Masks are named `<stem>.png` next to `<stem>.tiff`. Pair cubes and masks by sorted stem.
+- Classes, from `meta.json`: 0 background, 1 film, 2 basket, 3 cardboard, 4 video_tape, 5 filament, 6 bag.
+- Cubes are uint16, band-first `(224, 256, 256)`. The loader scales them to float32 in [0, 1].
+- Class weights use the hyperspectral training pixel counts, not the RGB-label counts in `meta.json`.
+- The dataset is CC BY 4.0, from [Zenodo record 10880544](https://zenodo.org/records/10880544). It is not in this repository.
 
-Full plan: [`docs/PLAN.md`](docs/PLAN.md).
+## Contributions
+
+- **Scott Nelson** — data loader and metric, training harness, CNN control, spatial attention blocks and segmentation head, band-collapsed control, head skip and its probe, the full-resolution experiments, and pull-request review.
+- **Tim Wada** — band tokenizer and its tests, spectral attention block and spectral pooling.
+- **Yash Shevkar** — half-resolution transformer screening runs, the warmup and gradient-clipping test with a second seed, and the run logs for those rows.
+- **Surya Reddy** — the problem and dataset part of the presentation.
+- **Prakhar Kumar Singh** — the part of the presentation comparing our design with the published models.
+
+Parts of the code and documentation were drafted with AI coding assistants (Cursor and Claude Code), then reviewed, tested and run by the team. The commit history marks those commits.
