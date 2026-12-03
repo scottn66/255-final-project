@@ -1,4 +1,4 @@
-"""Models. ``MiniNetSeg`` is the CNN control. ``BandTransformer`` is the scaffold."""
+"""Models. ``MiniNetSeg`` is the CNN control. ``BandTransformer`` is the band-token model."""
 
 _CNN = {"MiniNetSeg", "count_parameters"}
 _TRANSFORMER = {

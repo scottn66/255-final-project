@@ -71,12 +71,12 @@ def test_notebook_is_valid():
             assert isinstance(cell["outputs"], list)  # committed with the outputs of its Colab run
             ast.parse("".join(cell["source"]))
     header = "".join(nb["cells"][0]["source"])
-    assert "/blob/wp7-screen-notebook/notebooks/09_fullres_fused_vs_control.ipynb" in header
+    assert "/blob/main/notebooks/09_fullres_fused_vs_control.ipynb" in header
     assert header.rstrip().endswith("AI-assisted notebook; Scott reviews every line.")
 
 
 def test_default_settings(settings):
-    assert settings["BRANCH"] == "wp6-collapsed-tokenizer"
+    assert settings["BRANCH"] == "main"
     assert settings["RUNS"] == Path("/content/drive/MyDrive/sw_runs/fullres")
     assert settings["FULL_EPOCHS"] == 60
     assert settings["EXTEND"] is True

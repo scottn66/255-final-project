@@ -252,7 +252,7 @@ def judge_overfit(
     if "train_per_class_iou" not in rows[0]:
         raise KeyError(
             "metrics rows have no train_per_class_iou; the overfit check needs the "
-            "harness with training-set metrics (wp6-harness-gates or later)"
+            "harness with training-set metrics"
         )
     if int(rows[0]["epoch"]) != 1:
         raise ValueError(f"the log starts at epoch {rows[0]['epoch']}; judge a run from epoch 1")

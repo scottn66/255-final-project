@@ -13,8 +13,7 @@ def test_mininet_output_shape_and_param_count():
     assert sw.MiniNetSeg is MiniNetSeg
     model = MiniNetSeg()
     n_params = count_parameters(model)
-    # Scaffold band for the CNN control. The checkup bar (52.8 / 54.3) is a
-    # score target, not a parameter target. 571_879 is this default width.
+    # Parameter band for the CNN control. 571_879 is the default width.
     assert n_params == 571_879
     assert 400_000 <= n_params <= 800_000
 

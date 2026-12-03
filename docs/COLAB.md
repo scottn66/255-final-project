@@ -66,11 +66,7 @@ A run that `sw.gates` started without these flags resumes as before. Adding one 
 
 `notebooks/06_transformer_gates.ipynb` runs everything in this section in order with Runtime → Run all: setup, data, smoke, memory, overfit, and the half-resolution screening runs. It stops at the first failed gate.
 
-If the transformer stays background-only on more than a handful of cubes, use
-`notebooks/07_input_blind_ab.ipynb` on `wp6-colab-gates` (see
-[`docs/INPUT-BLIND.md`](INPUT-BLIND.md)): train-only `--standardize`,
-`--pe-init-std 0.02`, and `lr 3e-4`. That notebook’s default clone branch is
-`wp6-colab-gates`.
+If the transformer stays background-only on more than a handful of cubes, see [`docs/INPUT-BLIND.md`](INPUT-BLIND.md) and `notebooks/07_input_blind_ab.ipynb`: per-band `--standardize` from the training split only, `--lr 3e-4`, and optionally `--pe-init-std 0.02`.
 
 Run all asks once for the Drive sign-in. Keep its monitor cell running: an idle notebook can be recycled. After a disconnect, Run all again:
 - Gates 1 and 2 are skipped once `gates.json` on Drive records them for the commit.
@@ -78,7 +74,7 @@ Run all asks once for the Drive sign-in. Keep its monitor cell running: an idle 
 
 The steps below are the same gates by hand.
 
-Until the WP6 pull requests are merged, clone their branch instead of `main`: `git clone -b wp6-colab-gates https://github.com/scottn66/255-final-project.git`. Train in full precision first (no `--amp`).
+Train in full precision first (no `--amp`).
 
 1. Smoke. It must print `BandTransformer parameters: 488,487 (0.488M)`.
 
@@ -128,13 +124,26 @@ PYTHONPATH=src python -m sw.train --model transformer --data-root /content/sw_ov
    - **Still rising at epoch 600:** resume to 900 (`--resume /content/sw_gates/tf_overfit/last.pt --epochs 900`) before calling it a failure.
    - **Fail:** the loss is flat, or no epoch has all four large classes above 0.9. Run the CNN (`--model cnn`) on the same cubes and flags. If the CNN fits, look at the transformer (token order, tokenizer input scale, the head). If it does not fit either, look at the labels, the class weights and the loss.
 
-   Why 600 epochs: measured on real cubes on Nov 16, on Apple MPS (so not a Colab number). The transformer first passed at epochs 337, 447 and 433 (seeds 0, 1, 2); MiniNetSeg (one seed) passed at epoch 43. Training FG mIoU stayed under 0.1 for the first 94 to 131 epochs, while the model predicted almost only background; that is expected. Learning rates 3e-4 and 3e-3 were both slower than 1e-3. One seed's loss spiked around epoch 550 (0.10 to 1.13) at the constant learning rate, then recovered. That spike is a reason to land gradient clipping and warmup (the optimiser-recipe PR) before the long runs. The earlier rule (above 0.9 at 200 or 400 epochs on the first four images) came from synthetic data. On the real images it could judge only two classes, and whether it passed depended on the seed.
+   Why 600 epochs: measured on real cubes on Nov 16, on Apple MPS (so not a Colab number). The transformer first passed at epochs 337, 447 and 433 (seeds 0, 1, 2); MiniNetSeg (one seed) passed at epoch 43. Training FG mIoU stayed under 0.1 for the first 94 to 131 epochs, while the model predicted almost only background; that is expected. Learning rates 3e-4 and 3e-3 were both slower than 1e-3. One seed's loss spiked around epoch 550 (0.10 to 1.13) at the constant learning rate, then recovered. That spike is the reason for the `--clip-grad-norm` and `--warmup-steps` flags above. The earlier rule (above 0.9 at 200 or 400 epochs on the first four images) came from synthetic data. On the real images it could judge only two classes, and whether it passed depended on the seed.
 
 Each `metrics.jsonl` row has `train_fg_miou` and `train_per_class_iou` (from the predictions the training steps already make: train mode, before each step's update, so they lag a little), `train_seconds` (the training pass) and `epoch_seconds` (training plus validation). `metrics.csv` keeps its original columns. The transformer may use `--batch-size 1`; the CNN needs 2 or more (BatchNorm). A transformer `--crop-size` must be a multiple of the patch (8).
 
 ## Head skip
 
 `--head-skip` (transformer only, off by default) adds the head's spectral skip from `docs/RECIPE.md`: a 1x1 conv from the 224 bands of the model's input to 16 channels, at the input's own size (full resolution unless `--downsample` is set), joined to the decoder map before the head's last two convs. It adds 4,112 parameters: 492,599 for the fused model and 495,303 for the control. The log prints a `head skip  on ...` line when it is on, and nothing new when it is off. A checkpoint resumes only with the setting it was trained with, so give a head-skip run its own `--out-dir`. `notebooks/10_fullres_head_skip.ipynb` trains both models with it at full resolution and reads notebook 09's two runs as the no-skip reference.
+
+The full-resolution rows in `docs/RESULTS.md` were launched by notebooks 09 and 10 with the commands below, one `--out-dir` per run. There is no `--downsample`, so training is at 256×256. The seed is the default (0), and each run computes its own band statistics in its folder. The learning rate is constant, so a finished run can be resumed to more epochs.
+
+```bash
+# tf_fused_full
+PYTHONPATH=src python -m sw.train --model transformer --lr 3e-4 --batch-size 8 --no-cosine --standardize --epochs 60 --num-workers 2 --device cuda --out-dir /content/drive/MyDrive/sw_runs/fullres/tf_fused_full
+# tf_collapsed_full, the control
+PYTHONPATH=src python -m sw.train --model transformer --tokenizer collapsed --depth-spectral 0 --depth-spatial 8 --lr 3e-4 --batch-size 8 --no-cosine --standardize --epochs 60 --num-workers 2 --device cuda --out-dir /content/drive/MyDrive/sw_runs/fullres/tf_collapsed_full
+# cnn_full
+PYTHONPATH=src python -m sw.train --model cnn --lr 1e-3 --batch-size 8 --no-cosine --standardize --epochs 60 --num-workers 2 --device cuda --out-dir /content/drive/MyDrive/sw_runs/fullres/cnn_full
+```
+
+`tf_fused_full_skip` and `tf_collapsed_full_skip` are the first two commands with `--head-skip` added and their own `--out-dir`.
 
 The skip is a path from a pixel's spectrum to its logits that does not pass through the transformer, so a gain could come from the skip alone. To measure that on a finished run:
 

@@ -45,7 +45,7 @@ full-resolution spectral skip: 4,112 more parameters on either model.
 ``python -m sw.skip_probe`` scores such a run with each head path zeroed.
 
 ``--smoke`` is two optimizer steps on a few images. It is a CPU-friendly
-wiring check. The number it prints is not a result to put on a slide.
+wiring check. The number it prints is not a result.
 
 A full run reads every cube from disk each epoch (about 24 GB unzipped).
 That is a Colab GPU job. Put the cubes on local disk and the checkpoints

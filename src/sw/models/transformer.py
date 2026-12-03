@@ -1,4 +1,4 @@
-"""Band-token transformer scaffold.
+"""Band-token transformer.
 
 ``BandTransformer.forward`` is wiring only. It runs the tokenizer, then
 spectral blocks, a pool over band groups, a 2D spatial position

@@ -62,7 +62,7 @@ def test_blocks_reject_heads_that_do_not_divide_dim():
 
 
 def test_band_transformer_wiring_and_tokenizer_param_count():
-    """Tokenizer count is fixed by BandTokenizer. The TODO modules are not."""
+    """The tokenizer's parameter count is fixed by BandTokenizer."""
     import sw.models as models
     import sw.models.transformer as transformer
 
@@ -302,8 +302,7 @@ def test_band_transformer_adds_the_pe_on_the_tokenizer_grid():
     """The call in BandTransformer.forward: the PE runs, on (h, w) in that order.
 
     A 24 by 40 input is a 3 by 5 grid, so passing (w, h) would add the
-    5 by 3 table instead. depth_spatial=0 stops before the spatial-block
-    TODO; the head may still be a TODO, which is fine here.
+    5 by 3 table instead. depth_spatial=0 leaves the spatial blocks out.
     """
     torch.manual_seed(0)
     model = BandTransformer(depth_spectral=1, depth_spatial=0).eval()
@@ -318,7 +317,7 @@ def test_band_transformer_adds_the_pe_on_the_tokenizer_grid():
         with torch.no_grad():
             model(torch.rand(1, 224, 24, 40))
     except NotImplementedError:
-        pass  # SegHead is still a TODO; the PE call already happened
+        pass  # the PE call already happened
     finally:
         handle.remove()
     assert len(calls) == 1
@@ -528,7 +527,7 @@ def test_spatial_block_drop_path_is_per_image_and_off_in_eval():
 
 def test_band_transformer_runs_the_spatial_blocks_in_order():
     """The spatial blocks get the PE'd tokens, in sequence, at full size,
-    and the gradient reaches the tokenizer. The head may still be a TODO."""
+    and the gradient reaches the tokenizer."""
     torch.manual_seed(0)
     model = BandTransformer(depth_spectral=1, depth_spatial=3).train()
     seen = []

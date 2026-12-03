@@ -56,11 +56,11 @@ def test_notebook_is_valid():
             ast.parse("".join(cell["source"]))
     badge = "".join(nb["cells"][0]["source"])
     # The badge opens the file on the branch the Settings cell clones.
-    assert "/blob/wp7-screen-notebook/notebooks/08_screen_three_arms.ipynb" in badge
+    assert "/blob/main/notebooks/08_screen_three_arms.ipynb" in badge
 
 
 def test_default_settings(settings):
-    assert settings["BRANCH"] == "wp6-collapsed-tokenizer"
+    assert settings["BRANCH"] == "main"
     assert settings["RUNS"] == Path("/content/drive/MyDrive/sw_runs/screen")
     assert settings["SCREEN_EPOCHS"] == 30
     assert settings["RUN_TAGS"] == ["tf_fused_std", "tf_collapsed_std", "cnn_std"]
@@ -109,5 +109,5 @@ def test_guards_are_in_the_cells_that_need_them():
     # A live run whose log stopped growing raises; a dead one does not block the next tag.
     assert "quiet > limit" in monitor and "is stuck" in monitor
     assert "if tag in DEAD:\n            continue" in launch
-    # No claim about the teammate's flags.
+    # No claim that the earlier fused screen used the same flags.
     assert "at the same flags" not in "".join("".join(c["source"]) for c in _notebook()["cells"])

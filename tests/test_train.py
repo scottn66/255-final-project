@@ -318,7 +318,7 @@ def test_batch_size_one_is_rejected():
         train(torch.nn.Conv2d(1, 1, 1), TrainConfig(batch_size=1))
 
 
-# --- Harness gates: no-aug, training-set metrics, batch rules (WP6 PR 7) ---
+# --- Harness gates: no-aug, training-set metrics, batch rules ---
 
 
 def _cfg(**overrides):
@@ -1045,7 +1045,7 @@ def test_head_skip_off_trains_to_the_same_weights_as_the_default(tmp_path):
 
 
 
-# --- Optimiser recipe: warmup, gradient clipping, cosine floor (WP7) ---
+# --- Optimiser recipe: warmup, gradient clipping, cosine floor ---
 
 
 class _TinyHead(torch.nn.Module):

@@ -88,12 +88,12 @@ def test_notebook_is_valid():
     for widget_state in nb["metadata"].get("widgets", {}).values():
         assert isinstance(widget_state.get("state"), dict)
     header = "".join(nb["cells"][0]["source"])
-    assert "/blob/wp7-head-skip/notebooks/10_fullres_head_skip.ipynb" in header
+    assert "/blob/main/notebooks/10_fullres_head_skip.ipynb" in header
     assert header.rstrip().endswith("AI-assisted notebook; Scott reviews every line.")
 
 
 def test_default_settings(settings):
-    assert settings["BRANCH"] == "wp7-head-skip"
+    assert settings["BRANCH"] == "main"
     # Notebook 09's runs folder, so its finished no-skip folders sit beside the new ones.
     assert settings["RUNS"] == Path("/content/drive/MyDrive/sw_runs/fullres")
     assert settings["FULL_EPOCHS"] == 60
